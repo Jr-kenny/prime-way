@@ -472,6 +472,7 @@ export function Bridge({
               step.tx,
               wallet.address,
               connector,
+              wallet.chainId,
             );
             setExec((p) => (p ? { ...p, approveHash } : p));
             const receipt = await waitForReceipt(originChain, approveHash);
@@ -497,6 +498,7 @@ export function Bridge({
             step.tx,
             wallet.address,
             connector,
+            wallet.chainId,
           );
           setExec((p) => (p ? { ...p, depositHash } : p));
           saveLocalRecord({

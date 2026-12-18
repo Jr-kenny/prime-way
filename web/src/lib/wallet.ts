@@ -129,16 +129,19 @@ export async function getTokenBalances(
 }
 
 /** Send one Relay quote step transaction. Multichain model, like Relay:
- *  no network switching. Rabby, OKX, Zerion and other multichain wallets
- *  already hold every chain the user has funds on, so the transaction
- *  carries its chainId and the wallet signs it on that chain. Only a
- *  wallet that rejects a foreign-chain transaction gets one
- *  switch-and-retry. Returns the transaction hash. */
+ *  no network concept, no manual switching. Rabby, OKX, Zerion already
+ *  hold every chain the user has funds on. But OKX ignores the chainId
+ *  field on eth_sendTransaction and signs on its current network
+ *  (verified 2026-12-18 on primewaylive), so when the wallet's current
+ *  chain differs, the step goes through wallet_sendCalls, which names
+ *  its chain explicitly. Wallets without sendCalls get one automatic
+ *  switch, then the plain send. Returns the transaction hash. */
 export async function sendStepTransaction(
   chain: Chain,
   tx: QuoteStepTx,
   account: Address,
   connector?: Connector | null,
+  currentChainId?: number,
 ): Promise<string> {
   if (!connector) {
     throw new Error("Wallet is not ready. Reconnect and try again.");
@@ -146,8 +149,10 @@ export async function sendStepTransaction(
   const provider = (await connector.getProvider()) as {
     request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
   };
+  const hexChainId = `0x${chain.id.toString(16)}`;
+  const value = `0x${BigInt(tx.value || "0").toString(16)}`;
   const txParams = {
-    chainId: `0x${chain.id.toString(16)}`,
+    chainId: hexChainId,
     data: tx.data,
     from: account,
     ...(tx.gas ? { gas: `0x${BigInt(tx.gas).toString(16)}` } : {}),
@@ -160,29 +165,64 @@ export async function sendStepTransaction(
         }
       : {}),
     to: tx.to,
-    value: `0x${BigInt(tx.value || "0").toString(16)}`,
+    value,
   };
-  try {
-    return (await provider.request({
+  const sendPlain = async () =>
+    (await provider.request({
       method: "eth_sendTransaction",
       params: [txParams],
     })) as string;
+
+  if (currentChainId === chain.id) return sendPlain();
+
+  try {
+    const callsId = (await provider.request({
+      method: "wallet_sendCalls",
+      params: [
+        {
+          atomicRequired: false,
+          calls: [{ data: tx.data, to: tx.to, value }],
+          chainId: hexChainId,
+          from: account,
+          version: "2.0.0",
+        },
+      ],
+    })) as string | { id?: string };
+    const id = typeof callsId === "string" ? callsId : callsId?.id;
+    if (!id) throw new Error("Wallet returned no call id.");
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      const status = (await provider.request({
+        method: "wallet_getCallsStatus",
+        params: [id],
+      })) as {
+        receipts?: Array<{ transactionHash?: string }>;
+        status?: number;
+      };
+      const hash = status?.receipts?.[0]?.transactionHash;
+      if (hash) return hash;
+      if (status?.status !== undefined && status.status >= 400) {
+        throw new Error("Transaction failed in your wallet.");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+    throw new Error("Wallet did not confirm the transaction in time.");
   } catch (err) {
     const code = (err as { code?: number })?.code;
     const message = err instanceof Error ? err.message.toLowerCase() : "";
-    const chainMismatch =
-      code !== 4001 &&
-      (message.includes("chain") || code === 4902 || code === -32602);
-    if (!chainMismatch) throw err;
-    await provider.request({
-      method: "wallet_switchEthereumChain",
-      params: [{ chainId: txParams.chainId }],
-    });
-    return (await provider.request({
-      method: "eth_sendTransaction",
-      params: [txParams],
-    })) as string;
+    const unsupported =
+      code === -32601 ||
+      code === 4200 ||
+      message.includes("not supported") ||
+      message.includes("unsupported method") ||
+      message.includes("method not found");
+    if (!unsupported) throw err;
   }
+
+  await provider.request({
+    method: "wallet_switchEthereumChain",
+    params: [{ chainId: hexChainId }],
+  });
+  return sendPlain();
 }
 
 export async function waitForReceipt(
