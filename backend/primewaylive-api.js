@@ -193,6 +193,9 @@ function mapChainToNetwork(raw) {
     baseGasUsd: raw.id === 1 ? 1.5 : 0.05,
     accentHex: accentHexForChainId(raw.id),
     rpcLabel: `Relay · ${vmType.toUpperCase()}`,
+    rpcUrl: sanitizeHttpUrl(raw.httpRpcUrl),
+    nativeDecimals:
+      typeof raw.currency?.decimals === "number" ? raw.currency.decimals : 18,
     vmType,
     iconUrl: sanitizeHttpUrl(raw.iconUrl),
     depositEnabled: true,
