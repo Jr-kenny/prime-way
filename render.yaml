@@ -13,6 +13,11 @@ services:
     buildCommand: npm install && npm --prefix ../web install && npm --prefix ../web run build
     startCommand: node server.js
     plan: free
+    buildFilter:
+      paths:
+        - backend/**
+        - web/**
+        - render.yaml
     envVars:
       - key: NODE_ENV
         value: production

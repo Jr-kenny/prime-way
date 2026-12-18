@@ -1,3 +1,5 @@
+// Web UI builds live in ../web; Render buildFilter in render.yaml
+// must include web/** or web-only commits never deploy.
 // Prime Way backend: Relay quote service + Prime Way Web host.
 //
 // Small Node service using only Node built-ins (no npm install needed).
