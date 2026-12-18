@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isAddress, parseUnits, type Address } from "viem";
-import { useAccount, useSwitchChain, useWalletClient } from "wagmi";
+import { useAccount } from "wagmi";
 import {
   ZERO_ADDRESS,
   fetchChains,
@@ -23,7 +23,6 @@ import {
   getTokenBalance,
   getTokenBalances,
   sendStepTransaction,
-  switchToChain,
   waitForReceipt,
 } from "../lib/wallet";
 import {
@@ -114,8 +113,6 @@ export function Bridge({
   const quoteSeq = useRef(0);
   const executingRef = useRef(false);
   const { connector } = useAccount();
-  const { data: walletClient } = useWalletClient();
-  const { switchChainAsync } = useSwitchChain();
 
   // --- chains ------------------------------------------------------------
   useEffect(() => {
@@ -417,10 +414,6 @@ export function Bridge({
     if (!wallet || !originChain || !destChain || !originToken || !destToken) {
       return;
     }
-    if (!walletClient) {
-      setNotice("The wallet is not ready yet. Reconnect and try again.");
-      return;
-    }
     if (!isAddress(recipient || wallet.address)) {
       setNotice("The recipient address is not valid. Check it and try again.");
       return;
@@ -445,22 +438,6 @@ export function Bridge({
         throw new Error("Relay returned no executable steps for this quote.");
       }
       setQuote(fresh);
-
-      if (wallet.chainId !== originChain.id) {
-        try {
-          await switchToChain(originChain, switchChainAsync, connector);
-        } catch (err) {
-          const rejected =
-            (err as { code?: number })?.code === 4001 ||
-            (err instanceof Error &&
-              err.message.toLowerCase().includes("rejected"));
-          throw new Error(
-            rejected
-              ? `You rejected switching to ${originChain.displayName} in your wallet. Nothing was sent.`
-              : `Your wallet could not switch to ${originChain.displayName} automatically. Nothing was sent.`,
-          );
-        }
-      }
 
       let approveHash: string | null = null;
       let depositHash: string | null = null;
@@ -494,7 +471,7 @@ export function Bridge({
               originChain,
               step.tx,
               wallet.address,
-              walletClient,
+              connector,
             );
             setExec((p) => (p ? { ...p, approveHash } : p));
             const receipt = await waitForReceipt(originChain, approveHash);
@@ -519,7 +496,7 @@ export function Bridge({
             originChain,
             step.tx,
             wallet.address,
-            walletClient,
+            connector,
           );
           setExec((p) => (p ? { ...p, depositHash } : p));
           saveLocalRecord({
@@ -1104,8 +1081,6 @@ function humanError(err: unknown): string {
       return "The transaction reverted on chain. Nothing was sent.";
     }
     if (
-      msg.startsWith("You rejected switching") ||
-      msg.startsWith("Your wallet could not switch") ||
       msg.startsWith("Relay returned") ||
       msg.includes("reverted on-chain")
     ) {

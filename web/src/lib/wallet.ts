@@ -18,10 +18,8 @@ import {
   type Address,
   type Chain as ViemChain,
   type PublicClient,
-  type WalletClient,
 } from "viem";
 import type { Connector } from "wagmi";
-import { WAGMI_CHAINS } from "./wagmi";
 import type { Chain, QuoteStepTx } from "./relay";
 
 export interface ConnectedWallet {
@@ -52,71 +50,6 @@ export function getPublicClient(chain: Chain): PublicClient {
   return createPublicClient({
     chain: toViemChain(chain),
     transport: http(chain.rpcUrl),
-  });
-}
-
-/**
- * Ask the wallet to move to `chain`. Uses wagmi's chain switch when
- * the chain is in the wagmi config; for Relay chains outside that
- * config it falls back to the wallet's own switch/add-chain prompts
- * through the active connector's provider. Throws when the user
- * rejects.
- */
-export async function switchToChain(
-  chain: Chain,
-  switchChainAsync: (args: { chainId: number }) => Promise<unknown>,
-  connector?: Connector | null,
-): Promise<void> {
-  // Multichain model, like Relay: confirming a bridge moves the wallet
-  // to the origin chain automatically. The user never switches networks
-  // manually. Wagmi-known chains switch through wagmi; every other Relay
-  // chain goes straight to the wallet provider, because wagmi throws
-  // assorted not-configured errors for chains outside its config and
-  // the fallback must not depend on one exact error name.
-  const wagmiKnown = WAGMI_CHAINS.some((c) => c.id === chain.id);
-  if (wagmiKnown) {
-    await switchChainAsync({ chainId: chain.id });
-    return;
-  }
-  if (!connector) {
-    throw new Error("Wallet connector unavailable for chain switching.");
-  }
-  const provider = (await connector.getProvider()) as {
-    request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
-  };
-  const hexChainId = `0x${chain.id.toString(16)}`;
-  try {
-    await provider.request({
-      method: "wallet_switchEthereumChain",
-      params: [{ chainId: hexChainId }],
-    });
-    return;
-  } catch (err) {
-    const code = (err as { code?: number })?.code;
-    // 4902: wallet does not know the chain yet. Anything else, including
-    // the user rejecting the switch, is a real failure.
-    if (code !== 4902) throw err;
-  }
-  await provider.request({
-    method: "wallet_addEthereumChain",
-    params: [
-      {
-        blockExplorerUrls: chain.explorerUrl ? [chain.explorerUrl] : [],
-        chainId: hexChainId,
-        chainName: chain.displayName,
-        nativeCurrency: {
-          decimals: chain.nativeCurrency.decimals,
-          name: chain.nativeCurrency.symbol,
-          symbol: chain.nativeCurrency.symbol,
-        },
-        rpcUrls: chain.rpcUrl ? [chain.rpcUrl] : [],
-      },
-    ],
-  });
-  // Adding a chain usually switches to it, but not in every wallet.
-  await provider.request({
-    method: "wallet_switchEthereumChain",
-    params: [{ chainId: hexChainId }],
   });
 }
 
@@ -195,29 +128,61 @@ export async function getTokenBalances(
   }
 }
 
-/** Send one Relay quote step transaction through the connected
- *  wallet (wagmi wallet client). Gas fields from the quote are
- *  passed through when present so the wallet proposes the same
- *  execution Relay priced. Returns the transaction hash. */
+/** Send one Relay quote step transaction. Multichain model, like Relay:
+ *  no network switching. Rabby, OKX, Zerion and other multichain wallets
+ *  already hold every chain the user has funds on, so the transaction
+ *  carries its chainId and the wallet signs it on that chain. Only a
+ *  wallet that rejects a foreign-chain transaction gets one
+ *  switch-and-retry. Returns the transaction hash. */
 export async function sendStepTransaction(
   chain: Chain,
   tx: QuoteStepTx,
   account: Address,
-  walletClient: WalletClient,
+  connector?: Connector | null,
 ): Promise<string> {
-  const hash = await walletClient.sendTransaction({
-    account,
-    chain: toViemChain(chain),
-    data: tx.data as `0x${string}`,
-    gas: tx.gas ? BigInt(tx.gas) : undefined,
-    maxFeePerGas: tx.maxFeePerGas ? BigInt(tx.maxFeePerGas) : undefined,
-    maxPriorityFeePerGas: tx.maxPriorityFeePerGas
-      ? BigInt(tx.maxPriorityFeePerGas)
-      : undefined,
-    to: tx.to as Address,
-    value: BigInt(tx.value || "0"),
-  });
-  return hash;
+  if (!connector) {
+    throw new Error("Wallet is not ready. Reconnect and try again.");
+  }
+  const provider = (await connector.getProvider()) as {
+    request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
+  };
+  const txParams = {
+    chainId: `0x${chain.id.toString(16)}`,
+    data: tx.data,
+    from: account,
+    ...(tx.gas ? { gas: `0x${BigInt(tx.gas).toString(16)}` } : {}),
+    ...(tx.maxFeePerGas
+      ? { maxFeePerGas: `0x${BigInt(tx.maxFeePerGas).toString(16)}` }
+      : {}),
+    ...(tx.maxPriorityFeePerGas
+      ? {
+          maxPriorityFeePerGas: `0x${BigInt(tx.maxPriorityFeePerGas).toString(16)}`,
+        }
+      : {}),
+    to: tx.to,
+    value: `0x${BigInt(tx.value || "0").toString(16)}`,
+  };
+  try {
+    return (await provider.request({
+      method: "eth_sendTransaction",
+      params: [txParams],
+    })) as string;
+  } catch (err) {
+    const code = (err as { code?: number })?.code;
+    const message = err instanceof Error ? err.message.toLowerCase() : "";
+    const chainMismatch =
+      code !== 4001 &&
+      (message.includes("chain") || code === 4902 || code === -32602);
+    if (!chainMismatch) throw err;
+    await provider.request({
+      method: "wallet_switchEthereumChain",
+      params: [{ chainId: txParams.chainId }],
+    });
+    return (await provider.request({
+      method: "eth_sendTransaction",
+      params: [txParams],
+    })) as string;
+  }
 }
 
 export async function waitForReceipt(
