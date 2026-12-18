@@ -21,6 +21,7 @@ import {
   type WalletClient,
 } from "viem";
 import type { Connector } from "wagmi";
+import { WAGMI_CHAINS } from "./wagmi";
 import type { Chain, QuoteStepTx } from "./relay";
 
 export interface ConnectedWallet {
@@ -66,41 +67,57 @@ export async function switchToChain(
   switchChainAsync: (args: { chainId: number }) => Promise<unknown>,
   connector?: Connector | null,
 ): Promise<void> {
-  try {
+  // Multichain model, like Relay: confirming a bridge moves the wallet
+  // to the origin chain automatically. The user never switches networks
+  // manually. Wagmi-known chains switch through wagmi; every other Relay
+  // chain goes straight to the wallet provider, because wagmi throws
+  // assorted not-configured errors for chains outside its config and
+  // the fallback must not depend on one exact error name.
+  const wagmiKnown = WAGMI_CHAINS.some((c) => c.id === chain.id);
+  if (wagmiKnown) {
     await switchChainAsync({ chainId: chain.id });
     return;
-  } catch (err) {
-    const name = (err as { name?: string })?.name;
-    if (name !== "ChainNotConfiguredError" || !connector) throw err;
+  }
+  if (!connector) {
+    throw new Error("Wallet connector unavailable for chain switching.");
   }
   const provider = (await connector.getProvider()) as {
     request: (args: { method: string; params?: unknown[] }) => Promise<unknown>;
   };
+  const hexChainId = `0x${chain.id.toString(16)}`;
   try {
     await provider.request({
       method: "wallet_switchEthereumChain",
-      params: [{ chainId: `0x${chain.id.toString(16)}` }],
+      params: [{ chainId: hexChainId }],
     });
+    return;
   } catch (err) {
     const code = (err as { code?: number })?.code;
+    // 4902: wallet does not know the chain yet. Anything else, including
+    // the user rejecting the switch, is a real failure.
     if (code !== 4902) throw err;
-    await provider.request({
-      method: "wallet_addEthereumChain",
-      params: [
-        {
-          blockExplorerUrls: chain.explorerUrl ? [chain.explorerUrl] : [],
-          chainId: `0x${chain.id.toString(16)}`,
-          chainName: chain.displayName,
-          nativeCurrency: {
-            decimals: chain.nativeCurrency.decimals,
-            name: chain.nativeCurrency.symbol,
-            symbol: chain.nativeCurrency.symbol,
-          },
-          rpcUrls: chain.rpcUrl ? [chain.rpcUrl] : [],
-        },
-      ],
-    });
   }
+  await provider.request({
+    method: "wallet_addEthereumChain",
+    params: [
+      {
+        blockExplorerUrls: chain.explorerUrl ? [chain.explorerUrl] : [],
+        chainId: hexChainId,
+        chainName: chain.displayName,
+        nativeCurrency: {
+          decimals: chain.nativeCurrency.decimals,
+          name: chain.nativeCurrency.symbol,
+          symbol: chain.nativeCurrency.symbol,
+        },
+        rpcUrls: chain.rpcUrl ? [chain.rpcUrl] : [],
+      },
+    ],
+  });
+  // Adding a chain usually switches to it, but not in every wallet.
+  await provider.request({
+    method: "wallet_switchEthereumChain",
+    params: [{ chainId: hexChainId }],
+  });
 }
 
 export async function getNativeBalance(

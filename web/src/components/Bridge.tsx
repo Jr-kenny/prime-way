@@ -449,9 +449,15 @@ export function Bridge({
       if (wallet.chainId !== originChain.id) {
         try {
           await switchToChain(originChain, switchChainAsync, connector);
-        } catch {
+        } catch (err) {
+          const rejected =
+            (err as { code?: number })?.code === 4001 ||
+            (err instanceof Error &&
+              err.message.toLowerCase().includes("rejected"));
           throw new Error(
-            `Switch your wallet to ${originChain.displayName} and try again. Nothing was sent.`,
+            rejected
+              ? `You rejected switching to ${originChain.displayName} in your wallet. Nothing was sent.`
+              : `Your wallet could not switch to ${originChain.displayName} automatically. Nothing was sent.`,
           );
         }
       }
@@ -1094,7 +1100,18 @@ function humanError(err: unknown): string {
     if (msg.includes("insufficient funds") || msg.includes("Insufficient")) {
       return "Your wallet reported insufficient funds for this transaction, including gas. Add funds and try again. Nothing was sent.";
     }
-    return msg;
+    if (msg.toLowerCase().includes("reverted")) {
+      return "The transaction reverted on chain. Nothing was sent.";
+    }
+    if (
+      msg.startsWith("You rejected switching") ||
+      msg.startsWith("Your wallet could not switch") ||
+      msg.startsWith("Relay returned") ||
+      msg.includes("reverted on-chain")
+    ) {
+      return msg;
+    }
+    return "Something went wrong. Nothing was sent unless a transaction hash is shown above.";
   }
   return "Something went wrong. Nothing was sent unless a transaction hash is shown above.";
 }
