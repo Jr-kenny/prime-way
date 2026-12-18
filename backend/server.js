@@ -30,6 +30,7 @@
 const fs = require("node:fs");
 const http = require("node:http");
 const path = require("node:path");
+const { createPrimewayLiveApi } = require("./primewaylive-api");
 
 // Relay base URL. RELAY_API_BASE exists only so tests can point the
 // service at a local mock Relay; in production it stays unset and the
@@ -984,6 +985,12 @@ function handleStatic(req, res) {
 }
 
 function createServer() {
+  const primewayLiveApi = createPrimewayLiveApi({
+    sendJson,
+    readBody,
+    getChains,
+    relayApiBase: RELAY_API_BASE,
+  });
   return http.createServer((req, res) => {
     // Browser preflight for cross-origin POST /quote.
     if (req.method === "OPTIONS") {
@@ -1034,6 +1041,9 @@ function createServer() {
       handleRequests(req, res).catch(() => {
         if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
       });
+      return;
+    }
+    if (primewayLiveApi.handle(req, res)) {
       return;
     }
     if (req.method === "GET" && fs.existsSync(DIST_DIR)) {
