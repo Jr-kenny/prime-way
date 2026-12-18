@@ -9,7 +9,7 @@
 // server.js (/quote, /status, /chains, /currencies, /requests) are
 // untouched. Shapes here match what the PrimewayVi frontend expects:
 // raw Relay quote/status payloads, mapped chain/token configs, and
-// CoinGecko-backed prices and token market data.
+// Relay prices, CoinGecko only for token market stats and chart.
 
 const COINGECKO_API_BASE = (
   process.env.COINGECKO_API_BASE || "https://api.coingecko.com/api/v3"
@@ -31,20 +31,23 @@ const COINGECKO_IDS = {
   SOL: "solana",
 };
 
-const DEFAULT_REFERENCE_PRICES = {
-  ETH: 3240.0,
-  WETH: 3240.0,
-  USDC: 1.0,
-  USDT: 1.0,
-  DAI: 0.9998,
-  WBTC: 94850.0,
-  ARB: 0.92,
-  OP: 2.14,
-  POL: 0.54,
-  AVAX: 38.4,
-  LINK: 21.85,
-  BNB: 645.0,
-  SOL: 185.0,
+// Display prices come from Relay's token price endpoint, one
+// representative token per symbol. No hardcoded prices, no fallback
+// numbers: if Relay has not answered, there is no price.
+const RELAY_PRICE_TOKENS = {
+  ETH: { chainId: 1, address: "0x0000000000000000000000000000000000000000" },
+  WETH: { chainId: 1, address: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2" },
+  USDC: { chainId: 8453, address: "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913" },
+  USDT: { chainId: 1, address: "0xdac17f958d2ee523a2206206994597c13d831ec7" },
+  DAI: { chainId: 1, address: "0x6b175474e89094c44da98b954eedeac495271d0f" },
+  WBTC: { chainId: 1, address: "0x2260fac5e5542a773aa44fbcfeDf7c193bc2c599" },
+  ARB: { chainId: 42161, address: "0x912ce59144191c1204e64559fe8253a0e49e6548" },
+  OP: { chainId: 10, address: "0x4200000000000000000000000000000000000042" },
+  POL: { chainId: 137, address: "0x0000000000000000000000000000000000000000" },
+  AVAX: { chainId: 43114, address: "0x0000000000000000000000000000000000000000" },
+  LINK: { chainId: 1, address: "0x514910771af9ca656af840dff83e8264ecf986ca" },
+  BNB: { chainId: 56, address: "0x0000000000000000000000000000000000000000" },
+  SOL: { chainId: 792703809, address: "11111111111111111111111111111111" },
 };
 
 const COINGECKO_CHAIN_SLUGS = {
@@ -144,7 +147,6 @@ function mapCurrencyToToken(raw, chainIdFallback, vmTypeFallback = "evm") {
     address,
     decimals,
     isNative,
-    referenceUsdPrice: DEFAULT_REFERENCE_PRICES[upper] ?? 1.0,
     priceKey: upper,
     dailyChangePct: 0,
     logoURI: sanitizeHttpUrl(raw.metadata?.logoURI),
@@ -204,11 +206,7 @@ function mapChainToNetwork(raw) {
 }
 
 function createPrimewayLiveApi({ sendJson, readBody, getChains, relayApiBase }) {
-  let cachedPrices = {
-    prices: { ...DEFAULT_REFERENCE_PRICES },
-    source: "reference-engine",
-    updatedAt: Date.now(),
-  };
+  let cachedPrices = { prices: {}, source: "relay", updatedAt: 0 };
   const tokenDataCache = new Map();
 
   function relayHeaders() {
@@ -248,35 +246,39 @@ function createPrimewayLiveApi({ sendJson, readBody, getChains, relayApiBase }) 
   async function handlePrices(req, res) {
     if (
       Date.now() - cachedPrices.updatedAt < 45_000 &&
-      cachedPrices.source === "live-feed"
+      Object.keys(cachedPrices.prices).length > 0
     ) {
       sendJson(res, 200, cachedPrices);
       return;
     }
-    try {
-      const ids = Object.values(COINGECKO_IDS).join(",");
-      const upstream = await fetchWithTimeout(
-        `${COINGECKO_API_BASE}/simple/price?ids=${ids}&vs_currencies=usd`,
-        { headers: { accept: "application/json" } },
-        2500
-      );
-      if (upstream.ok) {
+    const entries = await Promise.allSettled(
+      Object.entries(RELAY_PRICE_TOKENS).map(async ([symbol, token]) => {
+        const upstream = await fetchWithTimeout(
+          `${relayApiBase}/currencies/token/price/v2?address=${token.address}&chainId=${token.chainId}`,
+          { headers: relayHeaders() },
+          5000
+        );
+        if (!upstream.ok) throw new Error(`Relay price ${symbol}`);
         const data = await upstream.json();
-        const nextPrices = { ...DEFAULT_REFERENCE_PRICES };
-        for (const [symbol, geckoId] of Object.entries(COINGECKO_IDS)) {
-          const usd = data[geckoId]?.usd;
-          if (typeof usd === "number" && Number.isFinite(usd) && usd > 0) {
-            nextPrices[symbol] = usd;
-          }
+        const price = Number(data.price);
+        if (!Number.isFinite(price) || price <= 0) {
+          throw new Error(`Relay price ${symbol} invalid`);
         }
-        cachedPrices = {
-          prices: nextPrices,
-          source: "live-feed",
-          updatedAt: Date.now(),
-        };
+        return [symbol, price];
+      })
+    );
+    const nextPrices = { ...cachedPrices.prices };
+    for (const entry of entries) {
+      if (entry.status === "fulfilled") {
+        nextPrices[entry.value[0]] = entry.value[1];
       }
-    } catch {
-      // Keep serving the last known prices.
+    }
+    if (Object.keys(nextPrices).length > 0) {
+      cachedPrices = {
+        prices: nextPrices,
+        source: "relay",
+        updatedAt: Date.now(),
+      };
     }
     sendJson(res, 200, cachedPrices);
   }
